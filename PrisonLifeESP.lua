@@ -37,20 +37,11 @@ local C = {
 }
 
 -- ── Typography & motion ────────────────────────────────
-local BODY, BOLD, MONO
-do
-    local ok, body, bold, mono = pcall(function()
-        return Font.fromEnum(Enum.Font.BuilderSans),
-            Font.fromName("BuilderSans", Enum.FontWeight.Bold),
-            Font.fromName("RobotoMono", Enum.FontWeight.Medium)
-    end)
-    if ok and body and bold and mono then
-        BODY, BOLD, MONO = body, bold, mono
-    else
-        -- Older client fallback: classic Gotham family
-        BODY, BOLD, MONO = Enum.Font.Gotham, Enum.Font.GothamBold, Enum.Font.Gotham
-    end
-end
+-- TextLabel.Font expects an Enum.Font (not a Font object), so stay on
+-- the enum families. Enum.Font.Code is the classic monospace face.
+local BODY = Enum.Font.Gotham
+local BOLD = Enum.Font.GothamBold
+local MONO = Enum.Font.Code
 
 -- Respect the player's reduced-motion setting (ui-design: animation §6)
 local function ti(seconds, style, dir)
