@@ -18,10 +18,12 @@ local LocalPlayer = Players.LocalPlayer
 
 -- ── State ───────────────────────────────────────────────
 local S = {
-    hitbox = true, hitboxSize = 1.5,
+    hitbox = true, hitboxSize = 1.5, hitboxMode = "resize",
     boxes = true, health = true, teamColors = true,
+    highlight = false,
     visible = true,
 }
+local shuttingDown = false
 
 -- ── Palette (modern dark) ───────────────────────────────
 local C = {
@@ -54,6 +56,11 @@ end
 -- Re-run guard: wipe a previous copy of this script's UI
 local old = CoreGui:FindFirstChild("PL_ExploitUI")
 if old then old:Destroy() end
+for _, ch in ipairs(CoreGui:GetChildren()) do
+    if ch:IsA("Highlight") and ch.Name == "PL_EspHighlight" then
+        ch:Destroy()
+    end
+end
 
 -- Connection registry so re-runs don't stack up orphaned listeners
 if _G.PL_ExploitConns then
@@ -332,9 +339,9 @@ local function slider(text, order, min, max, default, suffix, onChange)
 
     local value = default
     local dragging = false
-    local moveConn
 
     local function setFromX(x)
+        if shuttingDown then return end
         local t = math.clamp((x - trackBar.AbsolutePosition.X) / trackBar.AbsoluteSize.X, 0, 1)
         value = math.floor((min + t * (max - min)) * 10 + 0.5) / 10
         local ft = (value - min) / (max - min)
@@ -348,44 +355,180 @@ local function slider(text, order, min, max, default, suffix, onChange)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             setFromX(input.Position.X)
-            moveConn = UserInputService.InputChanged:Connect(function(i)
-                if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-                    setFromX(i.Position.X)
-                end
-            end)
         end
     end)
+    track(UserInputService.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            setFromX(i.Position.X)
+        end
+    end))
     track(UserInputService.InputEnded:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = false
-            if moveConn then moveConn:Disconnect() moveConn = nil end
         end
     end))
 
     return wrap
 end
 
+-- Segmented control: one active choice out of 2-3 options.
+local function segmented(text, order, options, defaultKey, onChange)
+    local wrap = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 80),
+        BackgroundColor3 = C.card,
+        BorderSizePixel = 0,
+        LayoutOrder = order,
+        ZIndex = 7,
+    }, content)
+    new("UICorner", { CornerRadius = UDim.new(0, 9) }, wrap)
+
+    new("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(12, 8),
+        Size = UDim2.new(1, -24, 0, 18),
+        Text = text,
+        TextColor3 = C.text,
+        Font = BODY,
+        TextSize = 15,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 8,
+    }, wrap)
+
+    local state = defaultKey
+    local buttons = {}
+    local function render()
+        for key, entry in pairs(buttons) do
+            local active = (key == state)
+            entry.btn.BackgroundColor3 = active and C.accent or C.bg
+            entry.btn.TextColor3 = active and C.bg or C.text
+            entry.stroke.Color = active and C.accent or C.off
+        end
+    end
+
+    local gap = 6
+    local bw = math.floor((248 - gap * (#options - 1)) / #options)
+    for i, opt in ipairs(options) do
+        local btn = new("TextButton", {
+            Position = UDim2.fromOffset(12 + (i - 1) * (bw + gap), 36),
+            Size = UDim2.fromOffset(bw, 36),
+            BackgroundColor3 = C.bg,
+            BorderSizePixel = 0,
+            Text = opt[2],
+            TextColor3 = C.text,
+            Font = BODY,
+            TextSize = 14,
+            AutoButtonColor = false,
+            ZIndex = 8,
+        }, wrap)
+        new("UICorner", { CornerRadius = UDim.new(0, 7) }, btn)
+        local stroke = new("UIStroke", { Color = C.off, Thickness = 1 }, btn)
+        buttons[opt[1]] = { btn = btn, stroke = stroke }
+
+        local key = opt[1]
+        btn.Activated:Connect(function()
+            if state == key or shuttingDown then return end
+            state = key
+            render()
+            if onChange then onChange(state) end
+        end)
+    end
+    render()
+    return wrap
+end
+
 -- ── Hitbox ──────────────────────────────────────────────
--- Scales other players' body parts from their original size,
--- so the slider is idempotent (no compounding on re-apply).
-local function applyHitbox(char, scale)
+-- Original sizes are stored in PL_OrigSize attributes so applying any
+-- mode is idempotent and can be fully restored on disable/unload.
+local HITBOX_PART = "PL_Hitbox"
+
+local function clearHitboxBox(char)
+    local box = char:FindFirstChild(HITBOX_PART)
+    if box then box:Destroy() end
+end
+
+local function restoreHitbox(char)
+    clearHitboxBox(char)
     for _, part in ipairs(char:GetChildren()) do
-        if part:IsA("BasePart") then
+        if part:IsA("BasePart") and part.Name ~= HITBOX_PART then
+            local orig = part:GetAttribute("PL_OrigSize")
+            if orig then part.Size = orig end
+        end
+    end
+end
+
+-- Transparent welded box around the body (local-only, not replicated).
+-- Works when the game maps a hit part to the character via its parent /
+-- Humanoid; if a weapon checks specific part names, use Resize instead.
+local function createHitboxBox(char, scale)
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    local minX, minY, minZ, maxX, maxY, maxZ
+    for _, part in ipairs(char:GetChildren()) do
+        if part:IsA("BasePart") and part.Name ~= HITBOX_PART then
+            local orig = part:GetAttribute("PL_OrigSize") or part.Size
+            local p = part.Position
+            local h = orig * 0.5
+            minX = math.min(minX or (p.X - h.X), p.X - h.X)
+            maxX = math.max(maxX or (p.X + h.X), p.X + h.X)
+            minY = math.min(minY or (p.Y - h.Y), p.Y - h.Y)
+            maxY = math.max(maxY or (p.Y + h.Y), p.Y + h.Y)
+            minZ = math.min(minZ or (p.Z - h.Z), p.Z - h.Z)
+            maxZ = math.max(maxZ or (p.Z + h.Z), p.Z + h.Z)
+        end
+    end
+    if not minX then return end
+
+    local center = Vector3.new((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2)
+    local ext = Vector3.new(maxX - minX, maxY - minY, maxZ - minZ)
+    local size = Vector3.new(
+        math.max(ext.X, 2.2) + 0.2,
+        math.max(ext.Y, 4.6) + 0.2,
+        math.max(ext.Z, 1.2) + 0.2
+    ) * scale
+
+    local box = Instance.new("Part")
+    box.Name = HITBOX_PART
+    box.Size = size
+    box.CFrame = CFrame.new(center) * root.CFrame.Rotation
+    box.Anchored = false
+    box.CanCollide = false
+    box.CanQuery = true
+    box.CanTouch = true
+    box.Massless = true
+    box.Transparency = 0.85
+    box.Color = Color3.fromRGB(255, 105, 105)
+    box.Material = Enum.Material.SmoothPlastic
+    box.CastShadow = false
+    box.TopSurface = Enum.SurfaceType.Smooth
+    box.BottomSurface = Enum.SurfaceType.Smooth
+    box.Parent = char
+
+    local weld = Instance.new("WeldConstraint")
+    weld.Part0 = root
+    weld.Part1 = box
+    weld.Parent = box
+end
+
+local function applyHitbox(char, mode, scale)
+    if mode == "box" then
+        restoreHitbox(char)
+        createHitboxBox(char, scale)
+        return
+    end
+    clearHitboxBox(char)
+    for _, part in ipairs(char:GetChildren()) do
+        if part:IsA("BasePart") and part.Name ~= HITBOX_PART then
             local orig = part:GetAttribute("PL_OrigSize")
             if not orig then
                 orig = part.Size
                 part:SetAttribute("PL_OrigSize", orig)
             end
-            part.Size = orig * scale
-        end
-    end
-end
-
-local function restoreHitbox(char)
-    for _, part in ipairs(char:GetChildren()) do
-        if part:IsA("BasePart") then
-            local orig = part:GetAttribute("PL_OrigSize")
-            if orig then part.Size = orig end
+            if mode == "root" then
+                part.Size = (part.Name == "HumanoidRootPart") and (orig * scale) or orig
+            else
+                part.Size = orig * scale
+            end
         end
     end
 end
@@ -394,7 +537,7 @@ local function refreshHitboxes()
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer and plr.Character then
             if S.hitbox then
-                applyHitbox(plr.Character, S.hitboxSize)
+                applyHitbox(plr.Character, S.hitboxMode, S.hitboxSize)
             else
                 restoreHitbox(plr.Character)
             end
@@ -405,15 +548,40 @@ end
 local function hookPlayer(plr)
     if plr == LocalPlayer then return end
     track(plr.CharacterAdded:Connect(function(char)
-        if S.hitbox then applyHitbox(char, S.hitboxSize) end
+        if S.hitbox then applyHitbox(char, S.hitboxMode, S.hitboxSize) end
     end))
     if plr.Character and S.hitbox then
-        applyHitbox(plr.Character, S.hitboxSize)
+        applyHitbox(plr.Character, S.hitboxMode, S.hitboxSize)
     end
 end
 
 for _, plr in ipairs(Players:GetPlayers()) do hookPlayer(plr) end
 track(Players.PlayerAdded:Connect(hookPlayer))
+
+-- Full unload: restores other players, removes ESP highlights, stops all
+-- listeners and destroys the UI. Unlike × / K this cannot be reopened.
+local function shutdown()
+    if shuttingDown then return end
+    shuttingDown = true
+    if _G.PL_ExploitConns then
+        for _, c in ipairs(_G.PL_ExploitConns) do
+            pcall(function() c:Disconnect() end)
+        end
+    end
+    _G.PL_ExploitConns = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            pcall(function() restoreHitbox(plr.Character) end)
+        end
+    end
+    for _, ch in ipairs(CoreGui:GetChildren()) do
+        if ch:IsA("Highlight") and ch.Name == "PL_EspHighlight" then
+            ch:Destroy()
+        end
+    end
+    _G.PL_TeleportSlots = nil
+    gui:Destroy()
+end
 
 -- ── Sections ────────────────────────────────────────────
 header("HITBOX", 1)
@@ -421,15 +589,29 @@ toggle("Enabled", 2, S.hitbox, function(v)
     S.hitbox = v
     refreshHitboxes()
 end)
-slider("Size", 3, 1, 3, S.hitboxSize, "x", function(v)
+segmented("Mode", 3, {
+    { "resize", "Resize" },
+    { "root", "Root only" },
+    { "box", "Box" },
+}, S.hitboxMode, function(key)
+    S.hitboxMode = key
+    if S.hitbox then refreshHitboxes() end
+end)
+slider("Size", 4, 1, 3, S.hitboxSize, "x", function(v)
     S.hitboxSize = v
     if S.hitbox then refreshHitboxes() end
 end)
 
-header("ESP", 4)
-toggle("Bounding boxes", 5, S.boxes, function(v) S.boxes = v end)
-toggle("Health bars", 6, S.health, function(v) S.health = v end)
-toggle("Team colors", 7, S.teamColors, function(v) S.teamColors = v end)
+header("ESP", 5)
+toggle("Outline", 6, S.boxes, function(v) S.boxes = v end)
+segmented("Outline style", 7, {
+    { "box", "Box" },
+    { "highlight", "Highlight" },
+}, S.highlight and "highlight" or "box", function(key)
+    S.highlight = (key == "highlight")
+end)
+toggle("Health bars", 8, S.health, function(v) S.health = v end)
+toggle("Team colors", 9, S.teamColors, function(v) S.teamColors = v end)
 
 new("TextLabel", {
     Size = UDim2.new(1, 0, 0, 14),
@@ -439,9 +621,199 @@ new("TextLabel", {
     Font = BODY,
     TextSize = 13,
     TextXAlignment = Enum.TextXAlignment.Left,
-    LayoutOrder = 8,
+    LayoutOrder = 10,
     ZIndex = 7,
 }, content)
+
+-- ── Teleport slots ─────────────────────────────────────
+local tpSlots = _G.PL_TeleportSlots or {}
+for i = 1, 3 do
+    local s = tpSlots[i]
+    if not s then
+        s = {}
+        tpSlots[i] = s
+    end
+    s.name = s.name or ("Spot " .. i)
+end
+_G.PL_TeleportSlots = tpSlots
+
+local function currentRootCFrame()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if root and hum and hum.Health > 0 then
+        return root.CFrame
+    end
+    return nil
+end
+
+local function teleportTo(cf)
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if root then
+        pcall(function() root.CFrame = cf end)
+    end
+end
+
+header("TELEPORT", 11)
+
+new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 14),
+    BackgroundTransparency = 1,
+    Text = "Snapshot where you stand, name it, and Go back later.",
+    TextColor3 = C.sub,
+    Font = BODY,
+    TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    LayoutOrder = 12,
+    ZIndex = 7,
+}, content)
+
+local function tpSlotRow(index, order)
+    local slot = tpSlots[index]
+    local defaultName = "Spot " .. index
+
+    local card = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 94),
+        BackgroundColor3 = C.card,
+        BorderSizePixel = 0,
+        LayoutOrder = order,
+        ZIndex = 7,
+    }, content)
+    new("UICorner", { CornerRadius = UDim.new(0, 9) }, card)
+
+    local nameBox = new("TextBox", {
+        Position = UDim2.fromOffset(10, 8),
+        Size = UDim2.new(1, -64, 0, 36),
+        BackgroundColor3 = C.bg,
+        BorderSizePixel = 0,
+        Text = slot.name or defaultName,
+        PlaceholderText = defaultName,
+        PlaceholderColor3 = C.sub,
+        TextColor3 = C.text,
+        Font = BODY,
+        TextSize = 14,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ClearTextOnFocus = false,
+        ZIndex = 8,
+    }, card)
+    new("UICorner", { CornerRadius = UDim.new(0, 7) }, nameBox)
+    new("UIStroke", { Color = C.off, Thickness = 1 }, nameBox)
+
+    local delBtn = new("TextButton", {
+        Position = UDim2.new(1, -46, 0, 8),
+        Size = UDim2.fromOffset(36, 36),
+        BackgroundColor3 = C.bg,
+        BorderSizePixel = 0,
+        Text = "×",
+        TextColor3 = C.text,
+        Font = BOLD,
+        TextSize = 18,
+        AutoButtonColor = false,
+        ZIndex = 8,
+    }, card)
+    new("UICorner", { CornerRadius = UDim.new(0, 7) }, delBtn)
+    new("UIStroke", { Color = C.off, Thickness = 1 }, delBtn)
+
+    local saveBtn = new("TextButton", {
+        Position = UDim2.fromOffset(10, 50),
+        Size = UDim2.fromOffset(122, 36),
+        BackgroundColor3 = C.bg,
+        BorderSizePixel = 0,
+        Text = "Save here",
+        TextColor3 = C.text,
+        Font = BOLD,
+        TextSize = 14,
+        AutoButtonColor = false,
+        ZIndex = 8,
+    }, card)
+    new("UICorner", { CornerRadius = UDim.new(0, 7) }, saveBtn)
+    new("UIStroke", { Color = C.off, Thickness = 1 }, saveBtn)
+
+    local goBtn = new("TextButton", {
+        Position = UDim2.new(1, -132, 0, 50),
+        Size = UDim2.fromOffset(122, 36),
+        BackgroundColor3 = C.bg,
+        BorderSizePixel = 0,
+        Text = "Go",
+        TextColor3 = C.sub,
+        Font = BOLD,
+        TextSize = 14,
+        AutoButtonColor = false,
+        ZIndex = 8,
+    }, card)
+    new("UICorner", { CornerRadius = UDim.new(0, 7) }, goBtn)
+    local goStroke = new("UIStroke", { Color = C.off, Thickness = 1, Transparency = 0.4 }, goBtn)
+
+    local function setName(raw)
+        local n = string.gsub(raw or "", "^%s+", "")
+        n = string.gsub(n, "%s+$", "")
+        if n == "" then n = defaultName end
+        if #n > 24 then n = string.sub(n, 1, 24) end
+        slot.name = n
+        return n
+    end
+
+    local function render()
+        saveBtn.Text = slot.cf and "Overwrite" or "Save here"
+        if slot.cf then
+            goBtn.BackgroundColor3 = C.accent
+            goBtn.TextColor3 = C.bg
+            goStroke.Color = C.accent
+            goStroke.Transparency = 0
+        else
+            goBtn.BackgroundColor3 = C.bg
+            goBtn.TextColor3 = C.sub
+            goStroke.Color = C.off
+            goStroke.Transparency = 0.4
+        end
+    end
+
+    nameBox.FocusLost:Connect(function()
+        nameBox.Text = setName(nameBox.Text)
+    end)
+
+    saveBtn.Activated:Connect(function()
+        local cf = currentRootCFrame()
+        if cf then
+            slot.cf = cf
+            render()
+        end
+    end)
+
+    goBtn.Activated:Connect(function()
+        if slot.cf then teleportTo(slot.cf) end
+    end)
+
+    delBtn.Activated:Connect(function()
+        slot.cf = nil
+        slot.name = defaultName
+        nameBox.Text = defaultName
+        render()
+    end)
+
+    render()
+end
+
+for i = 1, 3 do
+    tpSlotRow(i, 12 + i)
+end
+
+-- Full unload (not a hide): restores hitboxes, removes ESP/UI, stops listeners.
+local unloadBtn = new("TextButton", {
+    Size = UDim2.new(1, 0, 0, 44),
+    BackgroundColor3 = Color3.fromRGB(64, 36, 42),
+    BorderSizePixel = 0,
+    Text = "Unload & close script",
+    TextColor3 = Color3.fromRGB(255, 196, 196),
+    Font = BOLD,
+    TextSize = 14,
+    AutoButtonColor = false,
+    LayoutOrder = 30,
+    ZIndex = 7,
+}, content)
+new("UICorner", { CornerRadius = UDim.new(0, 9) }, unloadBtn)
+unloadBtn.Activated:Connect(shutdown)
 
 -- ── Window controls ─────────────────────────────────────
 local expanded = true
@@ -593,7 +965,24 @@ local function ensureEsp(plr)
         ZIndex = 2,
     }, espFolder)
 
-    e = { box = box, stroke = stroke, hpBg = hpBg, hpFill = hpFill, tag = tag }
+    -- Highlight outline style (optional; box is used as fallback if the
+    -- client can't create a Highlight). Parented to CoreGui and cleaned
+    -- up by name so re-runs/shutdown never leave stale outlines behind.
+    local okHl, hl = pcall(function()
+        local h = Instance.new("Highlight")
+        h.Name = "PL_EspHighlight"
+        h.FillTransparency = 1
+        h.OutlineColor = C.accent
+        h.OutlineSize = 2
+        h.OutlineTransparency = 0
+        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        h.Enabled = false
+        h.Parent = CoreGui
+        return h
+    end)
+    if not okHl then hl = nil end
+
+    e = { box = box, stroke = stroke, hpBg = hpBg, hpFill = hpFill, tag = tag, hl = hl }
     espCache[plr] = e
     return e
 end
@@ -609,6 +998,7 @@ local function updateEsp()
                 e.box:Destroy()
                 e.tag:Destroy()
                 e.hpBg:Destroy()
+                if e.hl then e.hl:Destroy() end
                 espCache[plr] = nil
             end
         end
@@ -636,9 +1026,16 @@ local function updateEsp()
                     local w = math.clamp(h * 0.5, 12, 140)
                     local x = mid.X
 
+                    local useHl = S.highlight and e.hl ~= nil
+
                     e.box.Position = UDim2.fromOffset(x - w / 2, yTop)
                     e.box.Size = UDim2.fromOffset(w, h)
-                    e.box.Visible = S.boxes
+                    e.box.Visible = S.boxes and not useHl
+
+                    if e.hl then
+                        if e.hl.Adornee ~= char then e.hl.Adornee = char end
+                        e.hl.Enabled = S.boxes and useHl
+                    end
 
                     local f = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
                     e.hpBg.Position = UDim2.fromOffset(x - w / 2 - 8, yTop)
@@ -653,6 +1050,7 @@ local function updateEsp()
                     if e.color ~= col then
                         e.color = col
                         e.stroke.Color = col
+                        if e.hl then e.hl.OutlineColor = col end
                     end
                     if e.tagText ~= tagText or e.tagColors ~= S.teamColors then
                         e.tagText = tagText
@@ -667,11 +1065,13 @@ local function updateEsp()
                     e.box.Visible = false
                     e.tag.Visible = false
                     e.hpBg.Visible = false
+                    if e.hl then e.hl.Enabled = false end
                 end
             else
                 e.box.Visible = false
                 e.tag.Visible = false
                 e.hpBg.Visible = false
+                if e.hl then e.hl.Enabled = false end
             end
         end
     end
@@ -682,6 +1082,7 @@ local function updateEsp()
             e.box:Destroy()
             e.tag:Destroy()
             e.hpBg:Destroy()
+            if e.hl then e.hl:Destroy() end
             espCache[plr] = nil
         end
     end
