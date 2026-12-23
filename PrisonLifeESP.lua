@@ -18,12 +18,15 @@ local LocalPlayer = Players.LocalPlayer
 
 -- ── State ───────────────────────────────────────────────
 local S = {
-    hitbox = true, hitboxSize = 1.5, hitboxMode = "resize",
+    hitbox = true, hitboxSize = 1.5, hitboxMode = "resize", enemiesOnly = true,
     boxes = true, health = true, teamColors = true,
-    highlight = false,
     visible = true,
 }
 local shuttingDown = false
+
+-- Instance names used by this script
+local HITBOX_PART = "PL_Hitbox"   -- legacy hitbox-box part (cleaned up if found)
+local ESP_BOX_PART = "PL_EspBox"  -- 3D physical ESP box
 
 -- ── Palette (modern dark) ───────────────────────────────
 local C = {
@@ -59,6 +62,11 @@ if old then old:Destroy() end
 for _, ch in ipairs(CoreGui:GetChildren()) do
     if ch:IsA("Highlight") and ch.Name == "PL_EspHighlight" then
         ch:Destroy()
+    end
+end
+for _, d in ipairs(workspace:GetChildren()) do
+    if d.Name == ESP_BOX_PART then
+        d:Destroy()
     end
 end
 
@@ -439,7 +447,9 @@ end
 -- ── Hitbox ──────────────────────────────────────────────
 -- Original sizes are stored in PL_OrigSize attributes so applying any
 -- mode is idempotent and can be fully restored on disable/unload.
-local HITBOX_PART = "PL_Hitbox"
+local TORSO_PARTS = {
+    Torso = true, UpperTorso = true, LowerTorso = true, HumanoidRootPart = true,
+}
 
 local function clearHitboxBox(char)
     local box = char:FindFirstChild(HITBOX_PART)
@@ -449,83 +459,24 @@ end
 local function restoreHitbox(char)
     clearHitboxBox(char)
     for _, part in ipairs(char:GetChildren()) do
-        if part:IsA("BasePart") and part.Name ~= HITBOX_PART then
+        if part:IsA("BasePart") and part.Name ~= HITBOX_PART and part.Name ~= ESP_BOX_PART then
             local orig = part:GetAttribute("PL_OrigSize")
             if orig then part.Size = orig end
         end
     end
 end
 
--- Transparent welded box around the body (local-only, not replicated).
--- Works when the game maps a hit part to the character via its parent /
--- Humanoid; if a weapon checks specific part names, use Resize instead.
-local function createHitboxBox(char, scale)
-    local root = char:FindFirstChild("HumanoidRootPart")
-    if not root then return end
-
-    local minX, minY, minZ, maxX, maxY, maxZ
-    for _, part in ipairs(char:GetChildren()) do
-        if part:IsA("BasePart") and part.Name ~= HITBOX_PART then
-            local orig = part:GetAttribute("PL_OrigSize") or part.Size
-            local p = part.Position
-            local h = orig * 0.5
-            minX = math.min(minX or (p.X - h.X), p.X - h.X)
-            maxX = math.max(maxX or (p.X + h.X), p.X + h.X)
-            minY = math.min(minY or (p.Y - h.Y), p.Y - h.Y)
-            maxY = math.max(maxY or (p.Y + h.Y), p.Y + h.Y)
-            minZ = math.min(minZ or (p.Z - h.Z), p.Z - h.Z)
-            maxZ = math.max(maxZ or (p.Z + h.Z), p.Z + h.Z)
-        end
-    end
-    if not minX then return end
-
-    local center = Vector3.new((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2)
-    local ext = Vector3.new(maxX - minX, maxY - minY, maxZ - minZ)
-    local size = Vector3.new(
-        math.max(ext.X, 2.2) + 0.2,
-        math.max(ext.Y, 4.6) + 0.2,
-        math.max(ext.Z, 1.2) + 0.2
-    ) * scale
-
-    local box = Instance.new("Part")
-    box.Name = HITBOX_PART
-    box.Size = size
-    box.CFrame = CFrame.new(center) * root.CFrame.Rotation
-    box.Anchored = false
-    box.CanCollide = false
-    box.CanQuery = true
-    box.CanTouch = true
-    box.Massless = true
-    box.Transparency = 0.85
-    box.Color = Color3.fromRGB(255, 105, 105)
-    box.Material = Enum.Material.SmoothPlastic
-    box.CastShadow = false
-    box.TopSurface = Enum.SurfaceType.Smooth
-    box.BottomSurface = Enum.SurfaceType.Smooth
-    box.Parent = char
-
-    local weld = Instance.new("WeldConstraint")
-    weld.Part0 = root
-    weld.Part1 = box
-    weld.Parent = box
-end
-
 local function applyHitbox(char, mode, scale)
-    if mode == "box" then
-        restoreHitbox(char)
-        createHitboxBox(char, scale)
-        return
-    end
     clearHitboxBox(char)
     for _, part in ipairs(char:GetChildren()) do
-        if part:IsA("BasePart") and part.Name ~= HITBOX_PART then
+        if part:IsA("BasePart") and part.Name ~= HITBOX_PART and part.Name ~= ESP_BOX_PART then
             local orig = part:GetAttribute("PL_OrigSize")
             if not orig then
                 orig = part.Size
                 part:SetAttribute("PL_OrigSize", orig)
             end
-            if mode == "root" then
-                part.Size = (part.Name == "HumanoidRootPart") and (orig * scale) or orig
+            if mode == "torso" then
+                part.Size = TORSO_PARTS[part.Name] and (orig * scale) or orig
             else
                 part.Size = orig * scale
             end
@@ -533,33 +484,64 @@ local function applyHitbox(char, mode, scale)
     end
 end
 
+-- Team filter: only extend hitboxes of players not on our team.
+-- If teams aren't assigned yet, everyone else counts as targetable.
+local function isEnemy(plr)
+    local myTeam = LocalPlayer.Team
+    if myTeam == nil then return true end
+    return plr.Team ~= myTeam
+end
+
+local function shouldExtend(plr)
+    if not S.hitbox then return false end
+    if S.enemiesOnly then return isEnemy(plr) end
+    return true
+end
+
+local function refreshPlayerHitbox(plr)
+    if plr == LocalPlayer or not plr.Character then return end
+    if shouldExtend(plr) then
+        applyHitbox(plr.Character, S.hitboxMode, S.hitboxSize)
+    else
+        restoreHitbox(plr.Character)
+    end
+end
+
 local function refreshHitboxes()
     for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer and plr.Character then
-            if S.hitbox then
-                applyHitbox(plr.Character, S.hitboxMode, S.hitboxSize)
-            else
-                restoreHitbox(plr.Character)
-            end
-        end
+        refreshPlayerHitbox(plr)
     end
 end
 
 local function hookPlayer(plr)
     if plr == LocalPlayer then return end
     track(plr.CharacterAdded:Connect(function(char)
-        if S.hitbox then applyHitbox(char, S.hitboxMode, S.hitboxSize) end
+        if shouldExtend(plr) then
+            applyHitbox(char, S.hitboxMode, S.hitboxSize)
+            -- Respawn characters can finish assembling a beat later; re-apply once.
+            task.defer(function()
+                if not shuttingDown and char.Parent and shouldExtend(plr) then
+                    applyHitbox(char, S.hitboxMode, S.hitboxSize)
+                end
+            end)
+        else
+            restoreHitbox(char)
+        end
     end))
-    if plr.Character and S.hitbox then
-        applyHitbox(plr.Character, S.hitboxMode, S.hitboxSize)
-    end
+    track(plr:GetPropertyChangedSignal("Team"):Connect(function()
+        if S.hitbox and S.enemiesOnly then refreshPlayerHitbox(plr) end
+    end))
+    refreshPlayerHitbox(plr)
 end
 
 for _, plr in ipairs(Players:GetPlayers()) do hookPlayer(plr) end
 track(Players.PlayerAdded:Connect(hookPlayer))
+track(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
+    if S.hitbox and S.enemiesOnly then refreshHitboxes() end
+end))
 
--- Full unload: restores other players, removes ESP highlights, stops all
--- listeners and destroys the UI. Unlike × / K this cannot be reopened.
+-- Full unload: restores other players, removes ESP boxes/UI, stops listeners.
+-- Unlike × / K this cannot be reopened.
 local function shutdown()
     if shuttingDown then return end
     shuttingDown = true
@@ -574,6 +556,12 @@ local function shutdown()
             pcall(function() restoreHitbox(plr.Character) end)
         end
     end
+    for _, d in ipairs(workspace:GetChildren()) do
+        if d.Name == ESP_BOX_PART or d.Name == HITBOX_PART then
+            d:Destroy()
+        end
+    end
+    -- Clean up any Highlight left by an older version of this script.
     for _, ch in ipairs(CoreGui:GetChildren()) do
         if ch:IsA("Highlight") and ch.Name == "PL_EspHighlight" then
             ch:Destroy()
@@ -589,27 +577,24 @@ toggle("Enabled", 2, S.hitbox, function(v)
     S.hitbox = v
     refreshHitboxes()
 end)
-segmented("Mode", 3, {
-    { "resize", "Resize" },
-    { "root", "Root only" },
-    { "box", "Box" },
+toggle("Enemies only", 3, S.enemiesOnly, function(v)
+    S.enemiesOnly = v
+    refreshHitboxes()
+end)
+segmented("Mode", 4, {
+    { "resize", "All parts" },
+    { "torso", "Torso" },
 }, S.hitboxMode, function(key)
     S.hitboxMode = key
     if S.hitbox then refreshHitboxes() end
 end)
-slider("Size", 4, 1, 3, S.hitboxSize, "x", function(v)
+slider("Size", 5, 1, 3, S.hitboxSize, "x", function(v)
     S.hitboxSize = v
     if S.hitbox then refreshHitboxes() end
 end)
 
-header("ESP", 5)
-toggle("Outline", 6, S.boxes, function(v) S.boxes = v end)
-segmented("Outline style", 7, {
-    { "box", "Box" },
-    { "highlight", "Highlight" },
-}, S.highlight and "highlight" or "box", function(key)
-    S.highlight = (key == "highlight")
-end)
+header("ESP", 6)
+toggle("ESP box (3D)", 7, S.boxes, function(v) S.boxes = v end)
 toggle("Health bars", 8, S.health, function(v) S.health = v end)
 toggle("Team colors", 9, S.teamColors, function(v) S.teamColors = v end)
 
@@ -874,8 +859,10 @@ track(UserInputService.InputEnded:Connect(function(input)
 end))
 
 -- ── ESP ─────────────────────────────────────────────────
--- Pure ScreenGui overlays positioned with WorldToScreenPoint,
--- so no Drawing API dependency (works everywhere, incl. mobile).
+-- 3D physical ESP: a translucent, anchored, client-only Part that follows
+-- each character. CanCollide/CanQuery/CanTouch are all off so it never
+-- collides, blocks bullets, or fires Touched events. Health bar + team tag
+-- stay on ScreenGui, anchored to the projected top/bottom of the 3D box.
 local espFolder = new("Frame", {
     Name = "Esp",
     BackgroundTransparency = 1,
@@ -911,22 +898,69 @@ local function healthColor(f)
     return Color3.fromRGB(math.floor(255 * (1 - f)), math.floor(210 * f + 30), 90)
 end
 
+-- Bounding box of all body parts in the root's local space, so the box
+-- is accurate for R6/R15 and follows the character's facing direction.
+local function measureCharBox(char, root)
+    local minX, minY, minZ, maxX, maxY, maxZ
+    local rootInv = root.CFrame:Inverse()
+    for _, part in ipairs(char:GetChildren()) do
+        if part:IsA("BasePart") and part.Name ~= ESP_BOX_PART and part.Name ~= HITBOX_PART then
+            local s = part:GetAttribute("PL_OrigSize") or part.Size
+            local h = s * 0.5
+            local cf = part.CFrame
+            for ix = 0, 1 do
+                for iy = 0, 1 do
+                    for iz = 0, 1 do
+                        local corner = cf * Vector3.new(
+                            ix == 0 and -h.X or h.X,
+                            iy == 0 and -h.Y or h.Y,
+                            iz == 0 and -h.Z or h.Z
+                        )
+                        local p = rootInv * corner
+                        minX = math.min(minX or p.X, p.X)
+                        maxX = math.max(maxX or p.X, p.X)
+                        minY = math.min(minY or p.Y, p.Y)
+                        maxY = math.max(maxY or p.Y, p.Y)
+                        minZ = math.min(minZ or p.Z, p.Z)
+                        maxZ = math.max(maxZ or p.Z, p.Z)
+                    end
+                end
+            end
+        end
+    end
+    if not minX then
+        return Vector3.new(0, 0.5, 0), Vector3.new(3.2, 5.4, 2.2)
+    end
+    local offset = Vector3.new((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2)
+    local size = Vector3.new(maxX - minX, maxY - minY, maxZ - minZ) + Vector3.new(0.25, 0.25, 0.25)
+    return offset, size
+end
+
+local function makeEspBoxPart()
+    local part = Instance.new("Part")
+    part.Name = ESP_BOX_PART
+    part.Anchored = true
+    part.CanCollide = false
+    part.CanQuery = false
+    part.CanTouch = false
+    part.Massless = true
+    part.CastShadow = false
+    part.Material = Enum.Material.SmoothPlastic
+    part.TopSurface = Enum.SurfaceType.Smooth
+    part.BottomSurface = Enum.SurfaceType.Smooth
+    part.Transparency = 1
+    part.Color = C.accent
+    part.Size = Vector3.new(3.2, 5.4, 2.2)
+    part.CFrame = CFrame.new(0, -500, 0)
+    part.Parent = workspace
+    return part
+end
+
 local function ensureEsp(plr)
     local e = espCache[plr]
     if e then return e end
 
-    local box = new("Frame", {
-        BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(0, 0),
-        Size = UDim2.fromOffset(0, 0),
-        Visible = false,
-        ZIndex = 2,
-    }, espFolder)
-    local stroke = new("UIStroke", {
-        Color = C.accent,
-        Thickness = 1.5,
-        Transparency = 0.05,
-    }, box)
+    local boxPart = makeEspBoxPart()
 
     local hpBg = new("Frame", {
         BackgroundColor3 = Color3.fromRGB(18, 20, 26),
@@ -965,24 +999,7 @@ local function ensureEsp(plr)
         ZIndex = 2,
     }, espFolder)
 
-    -- Highlight outline style (optional; box is used as fallback if the
-    -- client can't create a Highlight). Parented to CoreGui and cleaned
-    -- up by name so re-runs/shutdown never leave stale outlines behind.
-    local okHl, hl = pcall(function()
-        local h = Instance.new("Highlight")
-        h.Name = "PL_EspHighlight"
-        h.FillTransparency = 1
-        h.OutlineColor = C.accent
-        h.OutlineSize = 2
-        h.OutlineTransparency = 0
-        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        h.Enabled = false
-        h.Parent = CoreGui
-        return h
-    end)
-    if not okHl then hl = nil end
-
-    e = { box = box, stroke = stroke, hpBg = hpBg, hpFill = hpFill, tag = tag, hl = hl }
+    e = { boxPart = boxPart, hpBg = hpBg, hpFill = hpFill, tag = tag }
     espCache[plr] = e
     return e
 end
@@ -995,10 +1012,9 @@ local function updateEsp()
     if not S.boxes and not S.health then
         if next(espCache) ~= nil then
             for plr, e in pairs(espCache) do
-                e.box:Destroy()
+                e.boxPart:Destroy()
                 e.tag:Destroy()
                 e.hpBg:Destroy()
-                if e.hl then e.hl:Destroy() end
                 espCache[plr] = nil
             end
         end
@@ -1012,30 +1028,33 @@ local function updateEsp()
             local e = ensureEsp(plr)
             local char = plr.Character
             local root = char and char:FindFirstChild("HumanoidRootPart")
-            local head = char and char:FindFirstChild("Head")
             local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local shown = false
 
-            if char and root and head and hum then
-                local top = cam:WorldToScreenPoint(head.Position + Vector3.new(0, 0.7, 0))
-                local bot = cam:WorldToScreenPoint(root.Position - Vector3.new(0, 3.1, 0))
-                local mid = cam:WorldToScreenPoint(root.Position)
+            if char and root and hum then
+                -- (Re)measure when the character spawns or respawns.
+                if e.boxChar ~= char then
+                    e.boxChar = char
+                    e.boxOffset, e.boxSize = measureCharBox(char, root)
+                    e.boxPart.Size = e.boxSize
+                end
+
+                local boxCF = root.CFrame * CFrame.new(e.boxOffset)
+                e.boxPart.CFrame = boxCF
+
+                local halfY = e.boxSize.Y * 0.5
+                local top = cam:WorldToScreenPoint(boxCF * Vector3.new(0, halfY, 0))
+                local bot = cam:WorldToScreenPoint(boxCF * Vector3.new(0, -halfY, 0))
+                local mid = cam:WorldToScreenPoint(boxCF.Position)
 
                 if top.Z > 0 and bot.Z > 0 and mid.Z > 0 then
+                    shown = true
                     local yTop = math.min(top.Y, bot.Y)
                     local h = math.abs(bot.Y - top.Y)
                     local w = math.clamp(h * 0.5, 12, 140)
                     local x = mid.X
 
-                    local useHl = S.highlight and e.hl ~= nil
-
-                    e.box.Position = UDim2.fromOffset(x - w / 2, yTop)
-                    e.box.Size = UDim2.fromOffset(w, h)
-                    e.box.Visible = S.boxes and not useHl
-
-                    if e.hl then
-                        if e.hl.Adornee ~= char then e.hl.Adornee = char end
-                        e.hl.Enabled = S.boxes and useHl
-                    end
+                    e.boxPart.Transparency = S.boxes and 0.8 or 1
 
                     local f = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
                     e.hpBg.Position = UDim2.fromOffset(x - w / 2 - 8, yTop)
@@ -1049,8 +1068,7 @@ local function updateEsp()
                     local tagText = teamTag(plr.Team)
                     if e.color ~= col then
                         e.color = col
-                        e.stroke.Color = col
-                        if e.hl then e.hl.OutlineColor = col end
+                        e.boxPart.Color = col
                     end
                     if e.tagText ~= tagText or e.tagColors ~= S.teamColors then
                         e.tagText = tagText
@@ -1061,17 +1079,13 @@ local function updateEsp()
                     e.tag.Position = UDim2.fromOffset(x, yTop - 14)
                     e.tag.Size = UDim2.fromOffset(math.max(64, w), 13)
                     e.tag.Visible = S.boxes
-                else
-                    e.box.Visible = false
-                    e.tag.Visible = false
-                    e.hpBg.Visible = false
-                    if e.hl then e.hl.Enabled = false end
                 end
-            else
-                e.box.Visible = false
+            end
+
+            if not shown then
+                e.boxPart.Transparency = 1
                 e.tag.Visible = false
                 e.hpBg.Visible = false
-                if e.hl then e.hl.Enabled = false end
             end
         end
     end
@@ -1079,10 +1093,9 @@ local function updateEsp()
     -- Clean up ESP for players who left
     for plr, e in pairs(espCache) do
         if not active[plr] then
-            e.box:Destroy()
+            e.boxPart:Destroy()
             e.tag:Destroy()
             e.hpBg:Destroy()
-            if e.hl then e.hl:Destroy() end
             espCache[plr] = nil
         end
     end
